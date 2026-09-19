@@ -1,0 +1,72 @@
+/dts-v1/;
+
+/ {
+	model = "Apple iPhone 4S (N94AP) experimental Linux bring-up";
+	compatible = "apple,n94", "apple,s5l8940";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&aic>;
+
+	chosen {
+		bootargs = "console=tty0 loglevel=8 ignore_loglevel earlycon keep_bootcon initcall_debug lpj=1000000";
+		stdout-path = "/framebuffer";
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x1f700000>;
+	};
+
+	timebase@3f103020 {
+		compatible = "apple,n94-timebase";
+		reg = <0x3f103020 0x4>;
+		clock-frequency = <24000000>;
+		status = "okay";
+	};
+
+	usb-phy@36000000 {
+		compatible = "apple,n94-otg-phy";
+		reg = <0x36000000 0x1000>;
+		#phy-cells = <0>;
+		status = "disabled";
+	};
+
+	aic: interrupt-controller@3f200000 {
+		compatible = "apple,n94-aic";
+		reg = <0x3f200000 0x10000>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+	};
+
+	usb@36100000 {
+		compatible = "apple,n94-dwc2", "snps,dwc2";
+		reg = <0x36100000 0x10000>;
+		interrupts = <0x0b>;
+		dr_mode = "peripheral";
+		g-rx-fifo-size = <0x11b>;
+		g-np-tx-fifo-size = <0x100>;
+		status = "okay";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a9";
+			reg = <0>;
+		};
+	};
+
+	framebuffer {
+		compatible = "simple-framebuffer";
+		/* stage2 replaces this sentinel with iBEC's active buffer. */
+		reg = <0xdec0adde 0x00258000>;
+		width = <640>;
+		height = <960>;
+		stride = <2560>;
+		format = "x8r8g8b8";
+		status = "okay";
+	};
+};

@@ -1,0 +1,2065 @@
+--- a/arch/arm/boot/compressed/head.S
++++ b/arch/arm/boot/compressed/head.S
+@@ -228,6 +228,20 @@
+ #endif
+ 		mov	r7, r1			@ save architecture ID
+ 		mov	r8, r2			@ save atags pointer
++
++		/* N94: use the framebuffer selected by iBEC, not a fixed guess. */
++		movw	r4, #0x8150
++		movt	r4, #0x9ff4
++		ldr	r4, [r4]
++		ldr	r4, [r4]
++		movw	r5, #0xff00
++		movt	r5, #0x00ff
++		movw	r6, #0x2000
++		movt	r6, #0x0003		@ 640 * 320 pixels
++1:		str	r5, [r4], #4
++		subs	r6, r6, #1
++		bne	1b
++		dsb	sy
+ 
+ #ifndef CONFIG_CPU_V7M
+ 		/*
+--- a/arch/arm/kernel/head-common.S
++++ b/arch/arm/kernel/head-common.S
+@@ -79,6 +79,24 @@
+ 	mov	r7, r1
+ 	mov	r8, r2
+ 	mov	r10, r0
++
++	/* N94 bring-up marker: third band proves Linux enabled its own MMU. */
++	movw	r4, #0x8150
++	movt	r4, #0x9ff4
++	ldr	r4, [r4]
++	ldr	r5, [r4, #0x10]
++	ldr	r4, [r4]
++	movw	r6, #640
++	mul	r5, r6, r5
++	add	r4, r4, r5, lsl #2
++	movw	r5, #0x00ff
++	movt	r5, #0x00ff
++	movw	r6, #0x2000
++	movt	r6, #0x0003
++1:	str	r5, [r4], #4
++	subs	r6, r6, #1
++	bne	1b
++	dsb	sy
+ 
+ 	adr	r4, __mmap_switched_data
+ 	mov	fp, #0
+--- a/arch/arm/kernel/head.S
++++ b/arch/arm/kernel/head.S
+@@ -103,6 +103,24 @@
+ #endif
+ 	@ ensure svc mode and all interrupts masked
+ 	safe_svcmode_maskall r9
++
++	/* N94: second half-screen marker means decompressed Linux stext. */
++	movw	r4, #0x8150
++	movt	r4, #0x9ff4
++	ldr	r4, [r4]
++	ldr	r5, [r4, #0x10]	@ stride in pixels
++	ldr	r4, [r4]		@ active framebuffer
++	movw	r6, #320
++	mul	r5, r6, r5
++	add	r4, r4, r5, lsl #2
++	movw	r5, #0xffff
++	movt	r5, #0x0000
++	movw	r6, #0x2000
++	movt	r6, #0x0003		@ 640 * 320 pixels
++1:	str	r5, [r4], #4
++	subs	r6, r6, #1
++	bne	1b
++	dsb	sy
+ 
+ 	mrc	p15, 0, r9, c0, c0		@ get processor id
+ 	bl	__lookup_processor_type		@ r5=procinfo r9=cpuid
+@@ -230,6 +248,23 @@
+ 
+ 	ldr	r7, [r10, #PROCINFO_MM_MMUFLAGS] @ mm_mmuflags
+ 
++	/* N94: preserve identity access to iBEC state and active framebuffer. */
++	movw	r5, #0x09ff
++	orr	r3, r7, r5, lsl #SECTION_SHIFT
++	str	r3, [r4, r5, lsl #PMD_ENTRY_ORDER]
++	movw	r0, #0x8150
++	movt	r0, #0x9ff4
++	ldr	r0, [r0]
++	ldr	r0, [r0]
++	mov	r5, r0, lsr #SECTION_SHIFT
++	orr	r3, r7, r5, lsl #SECTION_SHIFT
++	mov	r6, #4			@ 2.5 MiB buffer may span 4 sections
++98:	str	r3, [r4, r5, lsl #PMD_ENTRY_ORDER]
++	add	r5, r5, #1
++	add	r3, r3, #1 << SECTION_SHIFT
++	subs	r6, r6, #1
++	bne	98b
++
+ 	/*
+ 	 * Create identity mapping to cater for __enable_mmu.
+ 	 * This identity mapping will be removed by paging_init().
+--- a/arch/arm/kernel/process.c
++++ b/arch/arm/kernel/process.c
+@@ -68,12 +68,21 @@
+ 
+ void (*arm_pm_idle)(void);
+ 
++#ifdef CONFIG_APPLE_N94_TIMEBASE
++extern bool n94_clockevent_poll_idle(void);
++#endif
++
+ /*
+  * Called from the core idle loop.
+  */
+ 
+ void arch_cpu_idle(void)
+ {
++#ifdef CONFIG_APPLE_N94_TIMEBASE
++	if (n94_clockevent_poll_idle())
++		return;
++#endif
++
+ 	if (arm_pm_idle)
+ 		arm_pm_idle();
+ 	else
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -13,15 +13,22 @@
+ #include <linux/utsname.h>
+ #include <linux/initrd.h>
+ #include <linux/console.h>
++#include <linux/font.h>
++#include <linux/io.h>
++#include <linux/linux_logo.h>
+ #include <linux/seq_file.h>
+ #include <linux/screen_info.h>
+ #include <linux/of_platform.h>
++#include <linux/of_address.h>
+ #include <linux/init.h>
+ #include <linux/kexec.h>
+ #include <linux/libfdt.h>
+ #include <linux/of_fdt.h>
+ #include <linux/cpu.h>
+ #include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irqdomain.h>
+ #include <linux/smp.h>
+ #include <linux/proc_fs.h>
+ #include <linux/memblock.h>
+@@ -29,6 +36,9 @@
+ #include <linux/compiler.h>
+ #include <linux/sort.h>
+ #include <linux/psci.h>
++#include <linux/random.h>
++
++#include <crypto/rng.h>
+ 
+ #include <asm/unified.h>
+ #include <asm/cp15.h>
+@@ -62,6 +72,1010 @@
+ #include <asm/kasan.h>
+ 
+ #include "atags.h"
++
++/*
++ * N94 has no upstream hardware RNG driver yet.  Seed the core CRNG from the
++ * health-tested kernel jitterentropy provider before userspace starts.  This
++ * keeps early Dropbear startup from blocking while USB is the only transport.
++ */
++static int __init n94_seed_crng_from_jitter(void)
++{
++	struct crypto_rng *rng;
++	u8 seed[32];
++	int ret;
++
++	if (!of_machine_is_compatible("apple,n94"))
++		return 0;
++
++	rng = crypto_alloc_rng("jitterentropy_rng", 0, 0);
++	if (IS_ERR(rng)) {
++		ret = PTR_ERR(rng);
++		pr_emerg("N94 jitterentropy unavailable: %d\n", ret);
++		return ret;
++	}
++
++	ret = crypto_rng_generate(rng, NULL, 0, seed, sizeof(seed));
++	if (ret) {
++		pr_emerg("N94 jitterentropy generation failed: %d\n", ret);
++	} else {
++		add_hwgenerator_randomness(seed, sizeof(seed),
++					   sizeof(seed) * 8, false);
++		pr_emerg("N94 jitterentropy seeded CRNG: 256 bits\n");
++	}
++
++	memzero_explicit(seed, sizeof(seed));
++	crypto_free_rng(rng);
++	return ret;
++}
++late_initcall(n94_seed_crng_from_jitter);
++
++/* Temporary framebuffer boot console for the N94 bring-up. */
++static void __iomem *n94_bootfb;
++static u32 n94_bootfb_width = 640;
++static u32 n94_bootfb_height = 960;
++static u32 n94_bootfb_stride = 2560;
++static u32 n94_bootfb_x;
++static u32 n94_bootfb_y;
++static u32 n94_bootfb_text_top;
++#define N94_FONT_CELL 12
++
++static void n94_bootfb_putc(char ch);
++static void n94_bootfb_draw_status(u32 original, u32 requested,
++				   u32 observed, bool ack,
++				   unsigned int c0, unsigned int n0,
++				   unsigned int c1, unsigned int n1,
++				   unsigned int c2, unsigned int n2);
++static void n94_bootfb_draw_timer_probe(u32 tb_first, u32 tb_second,
++					u32 cmp_first, u32 cmp_second);
++static void n94_bootfb_draw_event_probe(u32 before, u32 seen, u32 after,
++					u32 polls, bool fired);
++void n94_bootfb_draw_irq_probe(u32 event, u32 data, u32 ack, char state);
++void n94_bootfb_draw_clockevent(u32 programs, u32 delta,
++				u32 first, u32 second);
++#ifdef CONFIG_APPLE_N94_TWD_COUNT_PROBE
++static void n94_bootfb_draw_twd_probe(u32 count, u32 status, u32 polls,
++				      char state);
++#endif
++
++/* A5 AIC v1, rooted at arm-io physical base 0x30000000. */
++#define N94_AIC_VIRT		0xfe000000
++#define N94_AIC_INFO		0x0004
++#define N94_AIC_EVENT_DATA	0x2000
++#define N94_AIC_EVENT		0x2004
++#define N94_AIC_TIMER_ACK	0x200c
++#define N94_AIC_IPI_MASK_SET	0x2024
++#define N94_AIC_IRQ_MASK_SET(n)	(0x4100 + (((n) >> 5) << 2))
++#define N94_AIC_IRQ_HW_STATE(n)	(0x4200 + (((n) >> 5) << 2))
++#define N94_AIC_EVENT_TYPE	GENMASK(23, 16)
++#define N94_AIC_EVENT_TIMER	(7U << 16)
++#define N94_TIMER_EVENT_IRQ	0x0087
++
++#define N94_TIMER_VIRT		0xfe010000
++#define N94_TIMER_SIZE		0x00007000
++#define N94_TIMEBASE_COUNT	0x00003020
++#define N94_EVENT_CMP_CANDIDATE	0x00005014
++#define N94_MPCORE_VIRT		0xfe030000
++#define N94_GLOBAL_TIMER_LOW	0x0200
++#define N94_GLOBAL_TIMER_HIGH	0x0204
++#define N94_GLOBAL_TIMER_CTRL	0x0208
++#define N94_PRIVATE_TIMER_LOAD	0x0600
++#define N94_PRIVATE_TIMER_COUNT	0x0604
++#define N94_PRIVATE_TIMER_CTRL	0x0608
++#define N94_PRIVATE_TIMER_STATUS	0x060c
++#define N94_PERF_WORDS		(SZ_4K / sizeof(u32))
++#define N94_PMGR_CLOCK_GATE_BASE	0x1000
++#define N94_PERFCNT_CLOCK_GATE	0x007c
++
++#define N94_USB_PHY_VIRT	0xfe042000
++#define N94_USB_CORE_VIRT	0xfe050000
++#define N94_USB_GSNPSID		0x0040
++#define N94_USB_GHWCFG1		0x0044
++#define N94_USB_GHWCFG2		0x0048
++#define N94_USB_GHWCFG3		0x004c
++#define N94_USB_GHWCFG4		0x0050
++
++static void __iomem *n94_aic_base;
++static struct irq_domain *n94_aic_domain;
++static u32 n94_perf_snapshot[N94_PERF_WORDS];
++static struct {
++	bool valid;
++	u32 phypwr, phyclk, phyrst;
++	u32 snpsid, hwcfg1, hwcfg2, hwcfg3, hwcfg4, pcgcctl;
++} n94_usb_probe;
++#ifdef CONFIG_APPLE_N94_TIMER_IRQ_PROBE
++u32 n94_timer_irq_probe_armed;
++u32 n94_timer_irq_probe_seen;
++u32 n94_timer_irq_probe_event;
++u32 n94_timer_irq_probe_data;
++u32 n94_timer_irq_probe_ack;
++#endif
++struct n94_perf_result {
++	unsigned int changed;
++	unsigned int nonzero;
++};
++
++static void __init n94_usb_readonly_probe(void)
++{
++	void __iomem *phy = (void __iomem *)N94_USB_PHY_VIRT;
++	void __iomem *core = (void __iomem *)N94_USB_CORE_VIRT;
++	u32 snpsid, hwcfg1, hwcfg2, hwcfg3, hwcfg4;
++	u32 phypwr, phyclk, phyrst, pcgcctl;
++
++	if (!of_machine_is_compatible("apple,n94"))
++		return;
++
++	/* iBEC has already used this controller.  Sample its inherited state;
++	 * do not touch PMGR gates, reset, PHY tuning, or W1C registers here.
++	 */
++	phypwr = n94_usb_probe.phypwr = readl_relaxed(phy + 0x00);
++	phyclk = n94_usb_probe.phyclk = readl_relaxed(phy + 0x04);
++	phyrst = n94_usb_probe.phyrst = readl_relaxed(phy + 0x08);
++	snpsid = n94_usb_probe.snpsid = readl_relaxed(core + N94_USB_GSNPSID);
++	hwcfg1 = n94_usb_probe.hwcfg1 = readl_relaxed(core + N94_USB_GHWCFG1);
++	hwcfg2 = n94_usb_probe.hwcfg2 = readl_relaxed(core + N94_USB_GHWCFG2);
++	hwcfg3 = n94_usb_probe.hwcfg3 = readl_relaxed(core + N94_USB_GHWCFG3);
++	hwcfg4 = n94_usb_probe.hwcfg4 = readl_relaxed(core + N94_USB_GHWCFG4);
++	pcgcctl = n94_usb_probe.pcgcctl = readl_relaxed(core + 0x0e00);
++	n94_usb_probe.valid = true;
++
++	pr_emerg("N94 USB RO: PHY pwr=%08x clk=%08x rst=%08x\n",
++		 phypwr, phyclk, phyrst);
++	pr_emerg("N94 USB RO: GSNPSID=%08x HWCFG=%08x/%08x/%08x/%08x PCGCCTL=%08x\n",
++		 snpsid, hwcfg1, hwcfg2, hwcfg3, hwcfg4, pcgcctl);
++	if ((snpsid & 0xffff0000) == 0x4f540000)
++		pr_emerg("N94 USB RO: Synopsys OTG core confirmed, endpoints=%u fifo=%s\n",
++			 (hwcfg2 >> 10) & 0xf,
++			 hwcfg4 & BIT(25) ? "dedicated" : "shared");
++	else
++		pr_emerg("N94 USB RO: core signature not live; no registers changed\n");
++}
++
++static int n94_usb_probe_show(struct seq_file *m, void *unused)
++{
++	if (!n94_usb_probe.valid) {
++		seq_puts(m, "N94 USB probe did not run\n");
++		return 0;
++	}
++
++	seq_printf(m, "N94 USB RO PHY pwr=%08x clk=%08x rst=%08x\n",
++		   n94_usb_probe.phypwr, n94_usb_probe.phyclk,
++		   n94_usb_probe.phyrst);
++	seq_printf(m, "N94 USB RO GSNPSID=%08x\n", n94_usb_probe.snpsid);
++	seq_printf(m, "N94 USB RO HWCFG=%08x/%08x/%08x/%08x\n",
++		   n94_usb_probe.hwcfg1, n94_usb_probe.hwcfg2,
++		   n94_usb_probe.hwcfg3, n94_usb_probe.hwcfg4);
++	seq_printf(m, "N94 USB RO PCGCCTL=%08x signature=%s endpoints=%u fifo=%s\n",
++		   n94_usb_probe.pcgcctl,
++		   (n94_usb_probe.snpsid & 0xffff0000) == 0x4f540000 ?
++		   "synopsys-otg" : "not-live",
++		   (n94_usb_probe.hwcfg2 >> 10) & 0xf,
++		   n94_usb_probe.hwcfg4 & BIT(25) ? "dedicated" : "shared");
++	return 0;
++}
++
++static int __init n94_usb_probe_proc_init(void)
++{
++	if (!of_machine_is_compatible("apple,n94"))
++		return 0;
++	return proc_create_single("n94_usb_probe", 0444, NULL,
++				  n94_usb_probe_show) ? 0 : -ENOMEM;
++}
++late_initcall(n94_usb_probe_proc_init);
++
++static struct n94_perf_result __init
++n94_perfcounter_probe(const char *name, void __iomem *base)
++{
++	struct n94_perf_result result;
++	unsigned int changed = 0;
++	unsigned int nonzero = 0;
++	unsigned int shown = 0;
++	unsigned int delay;
++	unsigned int i;
++	u32 after;
++
++	for (i = 0; i < N94_PERF_WORDS; i++) {
++		n94_perf_snapshot[i] = readl_relaxed(base + i * sizeof(u32));
++		if (n94_perf_snapshot[i])
++			nonzero++;
++	}
++	for (delay = 0; delay < 200000; delay++)
++		cpu_relax();
++	dsb(sy);
++
++	for (i = 0; i < N94_PERF_WORDS; i++) {
++		after = readl_relaxed(base + i * sizeof(u32));
++		if (after == n94_perf_snapshot[i])
++			continue;
++		changed++;
++		if (shown++ < 24)
++			pr_emerg("N94 pc %s +%03x: %08x -> %08x d=%u\n",
++				 name, i * 4, n94_perf_snapshot[i], after,
++				 after - n94_perf_snapshot[i]);
++	}
++	pr_emerg("N94 pc %s: changed=%u nonzero=%u%s\n", name, changed,
++		 nonzero, changed > 24 ? " (first 24 shown)" : "");
++	result.changed = changed;
++	result.nonzero = nonzero;
++	return result;
++}
++
++static void __init n94_perfcounter_clock_probe(void)
++{
++	void __iomem *pmgr = (void __iomem *)N94_TIMER_VIRT;
++	void __iomem *gate = pmgr + N94_PMGR_CLOCK_GATE_BASE +
++			    N94_PERFCNT_CLOCK_GATE * sizeof(u32);
++	u32 original, requested, observed, restore;
++	struct n94_perf_result p0, p1, p2;
++	unsigned int polls;
++	bool ack;
++
++	/*
++	 * AppleS5L8940X resolves clock-gates ID 0x7c to PMGR +0x1000+
++	 * (id * 4).  Its active state is requested in bits [3:0] and mirrored
++	 * by hardware in bits [7:4].  Keep this diagnostic bounded and restore
++	 * the request nibble after sampling the three counter apertures.
++	 */
++	original = readl_relaxed(gate);
++	/* Match AppleS5L8940X's clock-gate method exactly: clear bit 8 and
++	 * request the fully-on state in the low nibble.  Bits [7:4] are the
++	 * hardware acknowledgement and are deliberately preserved here.
++	 */
++	requested = (original & 0xfffffef0) | 0x0f;
++	writel(requested, gate);
++	dsb(sy);
++	for (polls = 0; polls < 100000; polls++) {
++		observed = readl(gate);
++		if ((observed & 0x0f) == 0x0f &&
++		    ((observed >> 4) & 0x0f) == 0x0f)
++			break;
++		cpu_relax();
++	}
++	ack = polls < 100000;
++	pr_emerg("N94 PERFCNT gate +11f0: %08x -> %08x polls=%u ack=%s\n",
++		 original, observed, polls,
++		 ack ? "yes" : "timeout");
++
++	p0 = n94_perfcounter_probe("3f104000-on", pmgr + 0x4000);
++	p1 = n94_perfcounter_probe("3d300000-on", (void __iomem *)0xfe040000);
++	p2 = n94_perfcounter_probe("3f800000-on", (void __iomem *)0xfe041000);
++	n94_bootfb_draw_status(original, requested, observed, ack,
++			       p0.changed, p0.nonzero,
++			       p1.changed, p1.nonzero,
++			       p2.changed, p2.nonzero);
++
++	observed = readl_relaxed(gate);
++	restore = (observed & 0xfffffef0) | (original & 0x0f);
++	writel(restore, gate);
++	dsb(sy);
++	for (polls = 0; polls < 100000; polls++) {
++		observed = readl(gate);
++		if ((observed & 0x0f) == (original & 0x0f) &&
++		    ((observed >> 4) & 0x0f) == (original & 0x0f))
++			break;
++		cpu_relax();
++	}
++	pr_emerg("N94 PERFCNT gate restored: %08x polls=%u ack=%s\n",
++		 observed, polls, polls < 100000 ? "yes" : "timeout");
++}
++
++static u64 n94_timer_read(u32 low_offset, u32 high_offset)
++{
++	void __iomem *base = (void __iomem *)N94_TIMER_VIRT;
++	u32 high, low, high2;
++
++	do {
++		high = readl_relaxed(base + high_offset);
++		low = readl_relaxed(base + low_offset);
++		high2 = readl_relaxed(base + high_offset);
++	} while (high != high2);
++
++	return ((u64)high << 32) | low;
++}
++
++static void __init n94_timer_probe_pair(const char *name, u32 low_offset,
++					u32 high_offset)
++{
++	u64 first, second;
++	unsigned int delay;
++
++	first = n94_timer_read(low_offset, high_offset);
++	for (delay = 0; delay < 100000; delay++)
++		cpu_relax();
++	second = n94_timer_read(low_offset, high_offset);
++	pr_emerg("N94 timer %s [%04x/%04x]: %016llx -> %016llx d=%llu\n",
++		  name, low_offset, high_offset, first, second, second - first);
++	}
++
++static void __init n94_masked_event_probe(void)
++{
++	void __iomem *timer = (void __iomem *)N94_TIMER_VIRT;
++	const u32 state_offset = N94_AIC_IRQ_HW_STATE(N94_TIMER_EVENT_IRQ);
++	const u32 source_bit = BIT(N94_TIMER_EVENT_IRQ & 31);
++	u32 old_cmp, start, deadline, timer_now;
++	u32 state_before, state_seen, state_after;
++	unsigned int polls;
++	bool fired = false;
++
++	if (!n94_aic_base)
++		return;
++
++	/*
++	 * Keep source 0x87 hard-masked throughout.  AppleInterruptController
++	 * and the upstream AICv1 driver both identify +0x4100 as MASK_SET and
++	 * +0x4200 as the read-only hardware state bank.  This experiment only
++	 * asks whether programming the candidate comparator raises that line;
++	 * it never permits delivery to the CPU.
++	 */
++	writel(source_bit,
++	       n94_aic_base + N94_AIC_IRQ_MASK_SET(N94_TIMER_EVENT_IRQ));
++	dsb(sy);
++	state_before = readl(n94_aic_base + state_offset);
++	state_seen = state_before;
++	old_cmp = readl(timer + N94_EVENT_CMP_CANDIDATE);
++
++	if (state_before & source_bit) {
++		pr_emerg("N94 masked comparator probe skipped: IRQ 0x87 already pending (state=%08x)\n",
++			 state_before);
++		n94_bootfb_draw_event_probe(state_before, state_seen,
++					    state_before, 0, false);
++		return;
++	}
++
++	start = readl(timer + N94_TIMEBASE_COUNT);
++	deadline = start + 240000; /* 10 ms at the verified 24 MHz rate. */
++	writel(deadline, timer + N94_EVENT_CMP_CANDIDATE);
++	dsb(sy);
++
++	for (polls = 0; polls < 2000000; polls++) {
++		state_seen = readl(n94_aic_base + state_offset);
++		timer_now = readl(timer + N94_TIMEBASE_COUNT);
++		if (state_seen & source_bit) {
++			fired = true;
++			break;
++		}
++		if ((s32)(timer_now - (deadline + 240000)) >= 0)
++			break;
++		cpu_relax();
++	}
++
++	/* Restore the exact pre-test comparator value before reporting. */
++	writel(old_cmp, timer + N94_EVENT_CMP_CANDIDATE);
++	dsb(sy);
++	state_after = readl(n94_aic_base + state_offset);
++	pr_emerg("N94 masked comparator probe IRQ 0x87: cmp=%08x -> %08x -> %08x state=%08x/%08x/%08x polls=%u fired=%s\n",
++		 old_cmp, deadline, old_cmp, state_before, state_seen, state_after,
++		 polls, fired ? "yes" : "no");
++	n94_bootfb_draw_event_probe(state_before, state_seen, state_after,
++				    polls, fired);
++}
++
++#ifdef CONFIG_APPLE_N94_TWD_COUNT_PROBE
++static void __init n94_twd_count_probe(void __iomem *mpcore,
++				       void __iomem *timer)
++{
++	unsigned long flags;
++	u32 old_load, old_count, old_ctrl, old_status;
++	u32 count, status, start, stop, now;
++	u32 polls = 0;
++	bool saw_nonzero = false;
++	char state;
++
++	old_load = readl_relaxed(mpcore + N94_PRIVATE_TIMER_LOAD);
++	old_count = readl_relaxed(mpcore + N94_PRIVATE_TIMER_COUNT);
++	old_ctrl = readl_relaxed(mpcore + N94_PRIVATE_TIMER_CTRL);
++	old_status = readl_relaxed(mpcore + N94_PRIVATE_TIMER_STATUS);
++	if (old_count || (old_ctrl & BIT(0)) || (old_status & BIT(0))) {
++		pr_warn("N94 TWD count probe: skipped active timer load=%08x count=%08x ctrl=%08x status=%08x\n",
++			old_load, old_count, old_ctrl, old_status);
++		n94_bootfb_draw_twd_probe(old_count, old_status, 0, 'K');
++		return;
++	}
++
++	flags = arch_local_save_flags();
++	n94_bootfb_draw_twd_probe(old_count, old_status, 0, 'P');
++	local_irq_disable();
++	local_fiq_disable();
++	writel_relaxed(0, mpcore + N94_PRIVATE_TIMER_CTRL);
++	writel_relaxed(BIT(0), mpcore + N94_PRIVATE_TIMER_STATUS);
++
++	start = readl_relaxed(timer + N94_TIMEBASE_COUNT);
++	stop = start + 480000;
++	/* COUNTER is read-only; enabling reloads it from the LOAD register. */
++	writel_relaxed(0x00010000, mpcore + N94_PRIVATE_TIMER_LOAD);
++	/* Keep IRQ_ENABLE clear: setup_arch() is too early for IRQ delivery. */
++	writel_relaxed(BIT(0), mpcore + N94_PRIVATE_TIMER_CTRL);
++	dsb(sy);
++
++	do {
++		count = readl_relaxed(mpcore + N94_PRIVATE_TIMER_COUNT);
++		status = readl_relaxed(mpcore + N94_PRIVATE_TIMER_STATUS);
++		if (count)
++			saw_nonzero = true;
++		if ((status & BIT(0)) || (saw_nonzero && !count))
++			break;
++		now = readl_relaxed(timer + N94_TIMEBASE_COUNT);
++		polls++;
++		cpu_relax();
++	} while ((s32)(now - stop) < 0 && polls < 2000000);
++
++	count = readl_relaxed(mpcore + N94_PRIVATE_TIMER_COUNT);
++	status = readl_relaxed(mpcore + N94_PRIVATE_TIMER_STATUS);
++	writel_relaxed(0, mpcore + N94_PRIVATE_TIMER_CTRL);
++	writel_relaxed(BIT(0), mpcore + N94_PRIVATE_TIMER_STATUS);
++	writel_relaxed(old_load, mpcore + N94_PRIVATE_TIMER_LOAD);
++	writel_relaxed(old_ctrl, mpcore + N94_PRIVATE_TIMER_CTRL);
++	dsb(sy);
++	arch_local_irq_restore(flags);
++
++	state = (status & BIT(0)) ? 'S' :
++		saw_nonzero ? 'C' : 'N';
++	n94_bootfb_draw_twd_probe(count, status, polls, state);
++	pr_info("N94 TWD count probe: old=%08x/%08x/%08x/%08x count=%08x status=%08x polls=%u state=%c\n",
++		old_load, old_count, old_ctrl, old_status, count, status,
++		polls, state);
++}
++#else
++static inline void n94_twd_count_probe(void __iomem *mpcore,
++				       void __iomem *timer)
++{
++}
++#endif
++
++static void __init n94_timer_probe(void)
++{
++	void __iomem *timer = (void __iomem *)N94_TIMER_VIRT;
++	void __iomem *mpcore = (void __iomem *)N94_MPCORE_VIRT;
++	u64 gt_first, gt_second;
++	u32 gt_high, gt_low, gt_high2, gt_ctrl;
++	u32 wdt_first, wdt_second;
++	u32 cmp_first, cmp_second;
++	unsigned int delay;
++	u32 cbar;
++
++	if (!of_machine_is_compatible("apple,n94"))
++		return;
++
++	/*
++	 * Apple's generic ARM timebase code reads timer_base + 0x20 and its
++	 * event comparator at timer_base + 0x2014.  The proven N94 count at
++	 * PMGR +0x3020 implies a candidate timer_base at PMGR +0x3000 and a
++	 * candidate comparator at PMGR +0x5014.  Read both without modifying
++	 * the comparator, watchdog control or AIC state.
++	 */
++	wdt_first = readl_relaxed(timer + N94_TIMEBASE_COUNT);
++	cmp_first = readl_relaxed(timer + N94_EVENT_CMP_CANDIDATE);
++	for (delay = 0; delay < 100000; delay++)
++		cpu_relax();
++	dsb(sy);
++	cmp_second = readl_relaxed(timer + N94_EVENT_CMP_CANDIDATE);
++	wdt_second = readl_relaxed(timer + N94_TIMEBASE_COUNT);
++	pr_emerg("N94 watchdog count %08x -> %08x d=%u\n",
++		 wdt_first, wdt_second, wdt_second - wdt_first);
++	pr_emerg("N94 event comparator candidate +5014: %08x -> %08x "
++		 "d=%u lead=%d/%d (read-only)\n",
++		 cmp_first, cmp_second, cmp_second - cmp_first,
++		 (s32)(cmp_first - wdt_first),
++		 (s32)(cmp_second - wdt_second));
++	n94_bootfb_draw_timer_probe(wdt_first, wdt_second,
++				    cmp_first, cmp_second);
++	n94_masked_event_probe();
++
++	/* Read-only scan of all three perfcounter,s5l8940x DT apertures. */
++	n94_perfcounter_probe("3f104000", timer + 0x4000);
++	n94_perfcounter_probe("3d300000", (void __iomem *)0xfe040000);
++	n94_perfcounter_probe("3f800000", (void __iomem *)0xfe041000);
++	n94_perfcounter_clock_probe();
++
++	/* Implementations used by adjacent Apple SoCs used all three layouts. */
++	n94_timer_probe_pair("8720", 0x0084, 0x0080);
++	n94_timer_probe_pair("8920", 0x0200, 0x0204);
++	n94_timer_probe_pair("A4",   0x2000, 0x2004);
++
++	/* Cortex-A9 MPCore private-peripheral base (SCU/global/private timers). */
++	asm volatile("mrc p15, 4, %0, c15, c0, 0" : "=r" (cbar));
++	pr_emerg("N94 Cortex-A9 CBAR=%08x (global timer +0200, private +0600)\n",
++		  cbar & 0xffff8000);
++
++	if ((cbar & 0xffff8000) != 0x3e100000)
++		return;
++
++	gt_ctrl = readl_relaxed(mpcore + N94_GLOBAL_TIMER_CTRL);
++	if (!(gt_ctrl & BIT(0))) {
++		writel_relaxed(gt_ctrl | BIT(0),
++			       mpcore + N94_GLOBAL_TIMER_CTRL);
++		dsb(sy);
++	}
++	do {
++		gt_high = readl_relaxed(mpcore + N94_GLOBAL_TIMER_HIGH);
++		gt_low = readl_relaxed(mpcore + N94_GLOBAL_TIMER_LOW);
++		gt_high2 = readl_relaxed(mpcore + N94_GLOBAL_TIMER_HIGH);
++	} while (gt_high != gt_high2);
++	gt_first = ((u64)gt_high << 32) | gt_low;
++	for (delay = 0; delay < 100000; delay++)
++		cpu_relax();
++	do {
++		gt_high = readl_relaxed(mpcore + N94_GLOBAL_TIMER_HIGH);
++		gt_low = readl_relaxed(mpcore + N94_GLOBAL_TIMER_LOW);
++		gt_high2 = readl_relaxed(mpcore + N94_GLOBAL_TIMER_HIGH);
++	} while (gt_high != gt_high2);
++	gt_second = ((u64)gt_high << 32) | gt_low;
++	pr_emerg("N94 global timer ctrl=%08x: %016llx -> %016llx d=%llu\n",
++		  gt_ctrl, gt_first, gt_second, gt_second - gt_first);
++
++	n94_twd_count_probe(mpcore, timer);
++}
++
++static void n94_bootfb_irq_status(char phase, u32 count, u32 event);
++static u32 n94_irq_entries;
++static u32 n94_irq_first_event;
++extern bool n94_clockevent_handle_irq_event(void);
++/*
++ * N94 iOS 6.1.3 AppleInterruptController read-register callback at
++ * 0x80b06bdc uses LDREX, including EVENT and DATA reads. Preserve that
++ * transaction type instead of substituting LDR for the event handshake.
++ * CLREX discards the local reservation: this is not a read-modify-write.
++ * This is an N94-specific bring-up accessor, not a generic MMIO API.
++ */
++static u32 n94_aic_read_event_reg(unsigned int offset)
++{
++	u32 value;
++	void __iomem *addr = n94_aic_base + offset;
++
++	asm volatile("ldrex %0, [%1]\n\tclrex"
++		     : "=&r" (value) : "r" (addr) : "memory");
++	return value;
++}
++
++static void n94_aic_irq_mask(struct irq_data *d)
++{
++	writel_relaxed(BIT(d->hwirq & 31), n94_aic_base +
++			N94_AIC_IRQ_MASK_SET(d->hwirq));
++}
++
++static void n94_aic_irq_unmask(struct irq_data *d)
++{
++	/* Apple AICv1 MASK_CLR banks start at +0x4180. */
++	writel_relaxed(BIT(d->hwirq & 31), n94_aic_base +
++			0x4180 + ((d->hwirq >> 5) << 2));
++}
++
++static struct irq_chip n94_aic_chip = {
++	.name = "N94-AICv1",
++	.irq_mask = n94_aic_irq_mask,
++	.irq_unmask = n94_aic_irq_unmask,
++};
++
++static int n94_aic_domain_map(struct irq_domain *domain, unsigned int virq,
++			      irq_hw_number_t hwirq)
++{
++	irq_set_chip_and_handler(virq, &n94_aic_chip, handle_level_irq);
++	irq_set_chip_data(virq, n94_aic_base);
++	irq_set_noprobe(virq);
++	return 0;
++}
++
++static const struct irq_domain_ops n94_aic_domain_ops = {
++	.map = n94_aic_domain_map,
++	.xlate = irq_domain_xlate_onecell,
++};
++
++static void n94_aic_handle_irq(struct pt_regs *regs)
++{
++	u32 event = 0;
++	unsigned int budget = 32;
++	u32 count = ++n94_irq_entries;
++	bool show = count <= 16 || !(count & 0xff);
++
++	/* No printk here: IRQ may interrupt the console's own write path. */
++	if (show)
++		n94_bootfb_irq_status('A', count, 0);
++	if (!n94_aic_base)
++		return;
++
++	/* Reading EVENT acknowledges and auto-masks the delivered source. */
++	do {
++		event = n94_aic_read_event_reg(N94_AIC_EVENT);
++		if (count == 1 && budget == 32)
++			n94_irq_first_event = event;
++		if (show)
++			n94_bootfb_irq_status('B', count, event);
++		/* Type 7 is the private timer sentinel at the common IRQ entry. */
++		if ((event & N94_AIC_EVENT_TYPE) == (1U << 16) &&
++		    n94_aic_domain)
++			generic_handle_domain_irq(n94_aic_domain, event & 0xffff);
++		else if ((event & N94_AIC_EVENT_TYPE) == N94_AIC_EVENT_TIMER)
++			n94_clockevent_handle_irq_event();
++	} while ((event & N94_AIC_EVENT_TYPE) && --budget);
++	if (show)
++		n94_bootfb_irq_status('C', count, event);
++}
++
++static int __init n94_aic_of_init(struct device_node *node,
++				  struct device_node *parent)
++{
++	u32 nr_irqs;
++
++	n94_aic_base = (void __iomem *)N94_AIC_VIRT;
++	nr_irqs = readl_relaxed(n94_aic_base + N94_AIC_INFO) & 0xffff;
++	if (!nr_irqs || nr_irqs > 0x400)
++		nr_irqs = 0x400;
++	n94_aic_domain = irq_domain_add_linear(node, nr_irqs,
++					       &n94_aic_domain_ops, NULL);
++	if (!n94_aic_domain)
++		return -ENOMEM;
++	set_handle_irq(n94_aic_handle_irq);
++	pr_emerg("N94 AIC irqdomain ready: %u sources\n", nr_irqs);
++	return 0;
++}
++IRQCHIP_DECLARE(n94_aic, "apple,n94-aic", n94_aic_of_init);
++
++static void __init n94_aic_quiesce(void)
++{
++	u32 nr_irqs;
++	unsigned int irq;
++
++	if (!of_machine_is_compatible("apple,n94"))
++		return;
++
++	/* devicemaps_init() installs this mapping before the slab exists. */
++	n94_aic_base = (void __iomem *)N94_AIC_VIRT;
++
++	nr_irqs = readl_relaxed(n94_aic_base + N94_AIC_INFO) & 0xffff;
++	if (!nr_irqs || nr_irqs > 0x400)
++		nr_irqs = 0x400;
++	for (irq = 0; irq < nr_irqs; irq += 32)
++		writel_relaxed(~0U, n94_aic_base + N94_AIC_IRQ_MASK_SET(irq));
++	writel_relaxed(BIT(31) | BIT(0),
++		       n94_aic_base + N94_AIC_IPI_MASK_SET);
++	dsb(sy);
++	set_handle_irq(n94_aic_handle_irq);
++	pr_emerg("N94 AIC: %u IRQs masked, safe handler installed\n", nr_irqs);
++}
++
++static void n94_bootfb_clear(void)
++{
++	memset_io(n94_bootfb, 0, n94_bootfb_stride * n94_bootfb_height);
++}
++
++static void __init n94_bootfb_draw_logo(void)
++{
++	const struct linux_logo *logo = &logo_linux_clut224;
++	u32 x0 = N94_FONT_CELL;
++	u32 x, y, sx, sy;
++
++	for (y = 0; y < logo->height; y++) {
++		for (x = 0; x < logo->width; x++) {
++			u8 index = logo->data[y * logo->width + x];
++			u32 color = 0;
++
++			if (index >= 32 && index - 32 < logo->clutsize) {
++				const u8 *rgb = logo->clut + (index - 32) * 3;
++
++				color = (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
++			}
++			for (sy = 0; sy < 2; sy++)
++				for (sx = 0; sx < 2; sx++)
++					writel_relaxed(color, n94_bootfb +
++						(y * 2 + sy) * n94_bootfb_stride +
++						(x0 + x * 2 + sx) * 4);
++		}
++	}
++	n94_bootfb_x = 0;
++	n94_bootfb_y = logo->height * 2 + N94_FONT_CELL;
++	n94_bootfb_text_top = n94_bootfb_y;
++}
++
++static void n94_bootfb_scroll(void)
++{
++	void *fb = (__force void *)n94_bootfb;
++	size_t line = N94_FONT_CELL * n94_bootfb_stride;
++	size_t text = (n94_bootfb_height - n94_bootfb_text_top) *
++		n94_bootfb_stride;
++
++	/* Scroll only the text viewport; keep the Tux area untouched. */
++	memmove(fb + n94_bootfb_text_top * n94_bootfb_stride,
++		fb + (n94_bootfb_text_top + N94_FONT_CELL) *
++			n94_bootfb_stride,
++		text - line);
++	memset(fb + (n94_bootfb_height - N94_FONT_CELL) *
++		n94_bootfb_stride, 0, line);
++	dsb(sy);
++
++	n94_bootfb_x = 0;
++	n94_bootfb_y = n94_bootfb_height - N94_FONT_CELL;
++}
++
++static void n94_bootfb_putc(char ch)
++{
++	const u8 *glyph;
++	u32 row, col;
++
++	if (ch == '\r')
++		return;
++	if (ch == '\n') {
++		n94_bootfb_x = 0;
++		n94_bootfb_y += N94_FONT_CELL;
++		goto bounds;
++	}
++
++	glyph = font_vga_8x8.data + ((u8)ch * 8);
++	/* Nearest-neighbour 8x8 -> 12x12 scaling for a denser console. */
++	for (row = 0; row < N94_FONT_CELL; row++) {
++		u32 source_row = row * 8 / N94_FONT_CELL;
++
++		for (col = 0; col < N94_FONT_CELL; col++) {
++			u32 source_col = col * 8 / N94_FONT_CELL;
++			u32 color = glyph[source_row] & (0x80 >> source_col) ?
++				0x00ffffff : 0x00000000;
++
++			writel_relaxed(color, n94_bootfb +
++				(n94_bootfb_y + row) * n94_bootfb_stride +
++				(n94_bootfb_x + col) * 4);
++		}
++	}
++	n94_bootfb_x += N94_FONT_CELL;
++
++bounds:
++	if (n94_bootfb_x + N94_FONT_CELL > n94_bootfb_width) {
++		n94_bootfb_x = 0;
++		n94_bootfb_y += N94_FONT_CELL;
++	}
++	if (n94_bootfb_y + N94_FONT_CELL > n94_bootfb_height) {
++		n94_bootfb_scroll();
++	}
++}
++
++static void n94_bootfb_draw_text_at(u32 x, u32 y, const char *text,
++				    u32 color)
++{
++	while (*text && x + N94_FONT_CELL <= n94_bootfb_width) {
++		const u8 *glyph = font_vga_8x8.data + ((u8)*text++ * 8);
++		u32 row, col;
++
++		for (row = 0; row < N94_FONT_CELL; row++) {
++			u32 source_row = row * 8 / N94_FONT_CELL;
++
++			for (col = 0; col < N94_FONT_CELL; col++) {
++				u32 source_col = col * 8 / N94_FONT_CELL;
++				u32 pixel = glyph[source_row] &
++					(0x80 >> source_col) ? color : 0;
++
++				writel_relaxed(pixel, n94_bootfb +
++					(y + row) * n94_bootfb_stride +
++					(x + col) * 4);
++			}
++		}
++		x += N94_FONT_CELL;
++	}
++}
++
++static void n94_bootfb_clear_text_at(u32 x, u32 y)
++{
++	u32 row;
++
++	if (!n94_bootfb || x >= n94_bootfb_width ||
++	    y + N94_FONT_CELL > n94_bootfb_height)
++		return;
++	for (row = 0; row < N94_FONT_CELL; row++)
++		memset_io(n94_bootfb + (y + row) * n94_bootfb_stride + x * 4,
++			  0, (n94_bootfb_width - x) * 4);
++}
++
++/* Fixed HUD, disjoint from the scrolling printk area. */
++static void n94_bootfb_irq_status(char phase, u32 count, u32 event)
++{
++	char line[40];
++
++	if (!n94_bootfb)
++		return;
++	n94_bootfb_clear_text_at(200, 108);
++	scnprintf(line, sizeof(line), "IRQ FIRST E%08X", n94_irq_first_event);
++	n94_bootfb_draw_text_at(200, 108, line, 0x00ffff00);
++	n94_bootfb_clear_text_at(200, 156);
++	scnprintf(line, sizeof(line), "IRQ %c N%08X E%08X", phase, count, event);
++	n94_bootfb_draw_text_at(200, 156, line, 0x00ffff00);
++	/*
++	 * head.S leaves this RAM window cacheable. DSB alone does not
++	 * publish dirty pixels to scanout. Clean only the two HUD rows;
++	 * stage2 disabled PL310 before entering this kernel.
++	 */
++	__cpuc_flush_dcache_area((void __force *)
++		(n94_bootfb + 108 * n94_bootfb_stride),
++		N94_FONT_CELL * n94_bootfb_stride);
++	__cpuc_flush_dcache_area((void __force *)
++		(n94_bootfb + 156 * n94_bootfb_stride),
++		N94_FONT_CELL * n94_bootfb_stride);
++	dsb(sy);
++}
++
++static void n94_bootfb_draw_status(u32 original, u32 requested,
++				   u32 observed, bool ack,
++				   unsigned int c0, unsigned int n0,
++				   unsigned int c1, unsigned int n1,
++				   unsigned int c2, unsigned int n2)
++{
++	char line[48];
++
++	if (!n94_bootfb)
++		return;
++	scnprintf(line, sizeof(line), "G7C O%08X W%08X R%08X %c",
++		  original, requested, observed, ack ? 'A' : 'T');
++	n94_bootfb_draw_text_at(200, 36, line,
++				ack ? 0x0000ff00 : 0x00ff8000);
++	scnprintf(line, sizeof(line), "PC 1040 %u/%u 3D30 %u/%u 3F80 %u/%u",
++		  c0, n0, c1, n1, c2, n2);
++	n94_bootfb_draw_text_at(200, 60, line, 0x0000ffff);
++	dsb(sy);
++}
++
++static void n94_bootfb_draw_timer_probe(u32 tb_first, u32 tb_second,
++					u32 cmp_first, u32 cmp_second)
++{
++	char line[48];
++
++	if (!n94_bootfb)
++		return;
++	scnprintf(line, sizeof(line), "TB %08X>%08X D%u",
++		  tb_first, tb_second, tb_second - tb_first);
++	n94_bootfb_draw_text_at(200, 84, line, 0x0000ffff);
++	scnprintf(line, sizeof(line), "C14 %08X>%08X D%u",
++		  cmp_first, cmp_second, cmp_second - cmp_first);
++	n94_bootfb_draw_text_at(200, 108, line, 0x00ff8000);
++	dsb(sy);
++}
++
++static void n94_bootfb_draw_event_probe(u32 before, u32 seen, u32 after,
++					u32 polls, bool fired)
++{
++	char line[48];
++
++	if (!n94_bootfb)
++		return;
++	scnprintf(line, sizeof(line), "H87 %08X>%08X>%08X %c%u",
++		  before, seen, after, fired ? 'Y' : 'N', polls);
++	n94_bootfb_draw_text_at(200, 132, line,
++				fired ? 0x0000ff00 : 0x00ff8000);
++	dsb(sy);
++}
++
++void n94_bootfb_draw_irq_probe(u32 event, u32 data, u32 ack, char state)
++{
++	char line[48];
++
++	if (!n94_bootfb)
++		return;
++	scnprintf(line, sizeof(line), "IRQ E%08X D%08X A%08X H%c",
++		  event, data, ack, state);
++	n94_bootfb_draw_text_at(200, 156, line,
++				state == 'Y' ? 0x0000ff00 : 0x00ff8000);
++	dsb(sy);
++}
++
++void n94_bootfb_draw_clockevent(u32 programs, u32 delta,
++				u32 first, u32 second)
++{
++	char line[48];
++
++	if (!n94_bootfb)
++		return;
++	n94_bootfb_clear_text_at(200, 132);
++	scnprintf(line, sizeof(line), "CE N%u D%08X R%08X>%08X",
++		  programs, delta, first, second);
++	n94_bootfb_draw_text_at(200, 132, line,
++				first != second ? 0x0000ff00 : 0x00ff0000);
++	dsb(sy);
++}
++
++#ifdef CONFIG_APPLE_N94_TWD_COUNT_PROBE
++static void n94_bootfb_draw_twd_probe(u32 count, u32 status, u32 polls,
++				      char state)
++{
++	char line[48];
++	const char *result;
++	u32 color;
++
++	if (!n94_bootfb)
++		return;
++	switch (state) {
++	case 'S':
++		result = "TWD COUNT EXPIRED";
++		color = 0x0000ff00;
++		break;
++	case 'C':
++		result = "TWD COUNT MOVED";
++		color = 0x00ffff00;
++		break;
++	case 'N':
++		result = "TWD NO COUNT";
++		color = 0x00ff0000;
++		break;
++	case 'K':
++		result = "TWD SKIP ACTIVE";
++		color = 0x00ff8000;
++		break;
++	default:
++		result = "TWD PROBE RUNNING";
++		color = 0x00ff8000;
++		break;
++	}
++
++	/* Replace the obsolete H87 row and make each update self-erasing. */
++	n94_bootfb_clear_text_at(200, 132);
++	scnprintf(line, sizeof(line), "TWD C%08X S%X P%u",
++		  count, status, polls);
++	n94_bootfb_draw_text_at(200, 132, line, color);
++	n94_bootfb_clear_text_at(200, 156);
++	n94_bootfb_draw_text_at(200, 156, result, color);
++	dsb(sy);
++}
++#endif
++
++static void n94_bootfb_write(struct console *con, const char *s,
++			     unsigned int count)
++{
++	while (count--)
++		n94_bootfb_putc(*s++);
++}
++
++static struct console n94_bootfb_console = {
++	.name = "n94fb",
++	.write = n94_bootfb_write,
++	.flags = CON_PRINTBUFFER | CON_BOOT,
++	.index = -1,
++};
++
++static void __init n94_bootfb_early_init(void)
++{
++	void __iomem *object;
++
++	/* These two iBEC pages are identity-mapped by the N94 head code. */
++	object = (void __iomem *)(uintptr_t)
++		readl_relaxed((void __iomem *)0x9ff48150);
++	if (!object)
++		return;
++	n94_bootfb = (void __iomem *)(uintptr_t)readl_relaxed(object);
++	n94_bootfb_stride = readl_relaxed(object + 0x10) * 4;
++	if (!n94_bootfb || !n94_bootfb_stride)
++		return;
++	n94_bootfb_x = 0;
++	n94_bootfb_y = 0;
++	n94_bootfb_clear();
++	n94_bootfb_draw_logo();
++	register_console(&n94_bootfb_console);
++	pr_emerg("N94 framebuffer=%08lx object=%08lx stride=%u\n",
++		 (unsigned long)n94_bootfb, (unsigned long)object,
++		 n94_bootfb_stride);
++}
++
++static void __init n94_bootfb_early_fini(void)
++{
++	if (!n94_bootfb)
++		return;
++	pr_emerg("N94: early setup complete, entering paging_init\n");
++}
++
++static void __init n94_bootfb_init(void)
++{
++	struct device_node *np;
++	struct resource res;
++
++	if (n94_bootfb)
++		return;
++	if (!of_machine_is_compatible("apple,n94"))
++		return;
++	np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
++	if (!np || of_address_to_resource(np, 0, &res))
++		return;
++	of_property_read_u32(np, "width", &n94_bootfb_width);
++	of_property_read_u32(np, "height", &n94_bootfb_height);
++	of_property_read_u32(np, "stride", &n94_bootfb_stride);
++	n94_bootfb = ioremap(res.start, resource_size(&res));
++	if (!n94_bootfb)
++		return;
++	n94_bootfb_clear();
++	n94_bootfb_draw_logo();
++	register_console(&n94_bootfb_console);
++}
+ 
+ 
+ #if defined(CONFIG_FPE_NWFPE) || defined(CONFIG_FPE_FASTFPE)
+@@ -1142,6 +2156,7 @@
+ 	early_ioremap_init();
+ 
+ 	parse_early_param();
++	n94_bootfb_early_init();
+ 
+ #ifdef CONFIG_MMU
+ 	early_mm_init(mdesc);
+@@ -1158,6 +2173,7 @@
+ 	/* Memory may have been removed so recalculate the bounds. */
+ 	adjust_lowmem_bounds();
+ 
++	n94_bootfb_early_fini();
+ 	early_ioremap_reset();
+ 
+ 	paging_init(mdesc);
+@@ -1170,6 +2186,10 @@
+ 	}
+ 
+ 	unflatten_device_tree();
++	n94_bootfb_init();
++	n94_usb_readonly_probe();
++	n94_aic_quiesce();
++	n94_timer_probe();
+ 
+ 	arm_dt_init_cpu_maps();
+ 	psci_dt_init();
+--- a/arch/arm/kernel/time.c
++++ b/arch/arm/kernel/time.c
+@@ -94,6 +94,12 @@
+ 		of_clk_init(NULL);
+ #endif
+ 		timer_probe();
++		if (IS_ENABLED(CONFIG_APPLE_N94_TIMEBASE) &&
++		    of_machine_is_compatible("apple,n94"))
++			pr_emerg("N94 TIME 1 timer_probe returned\n");
+ 		tick_setup_hrtimer_broadcast();
++		if (IS_ENABLED(CONFIG_APPLE_N94_TIMEBASE) &&
++		    of_machine_is_compatible("apple,n94"))
++			pr_emerg("N94 TIME 2 broadcast setup returned\n");
+ 	}
+ }
+--- a/arch/arm/kernel/traps.c
++++ b/arch/arm/kernel/traps.c
+@@ -22,6 +22,7 @@
+ #include <linux/bug.h>
+ #include <linux/delay.h>
+ #include <linux/init.h>
++#include <linux/of.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/task_stack.h>
+@@ -51,6 +52,11 @@
+ 
+ void *vectors_page;
+ 
++/* Temporary init/main.c breadcrumbs for the experimental N94 port. */
++extern initcall_t n94_active_initcall;
++extern initcall_t n94_last_initcall;
++extern void n94_clockevent_handle_fiq(void);
++
+ #ifdef CONFIG_DEBUG_USER
+ unsigned int user_debug;
+ 
+@@ -302,6 +308,9 @@
+ 		dump_backtrace(regs, tsk, KERN_EMERG);
+ 		dump_instr(KERN_EMERG, regs);
+ 	}
++
++	pr_emerg("N94 oops breadcrumb: active initcall=%pS last=%pS\n",
++		 (void *)n94_active_initcall, (void *)n94_last_initcall);
+ 
+ 	return 0;
+ }
+@@ -517,6 +526,20 @@
+ {
+ 	struct pt_regs *old_regs = set_irq_regs(regs);
+ 
++	/*
++	 * On S5L8940X the platform decrementer is wired directly to FIQ.  XNU's
++	 * tbd_ops likewise supplies a dedicated FIQ trampoline.  Enter normal
++	 * hardirq accounting here so the clockevent handler may run the timer
++	 * softirq on exit; treating this source as an NMI would forbid that.
++	 */
++	if (IS_ENABLED(CONFIG_APPLE_N94_TIMEBASE)) {
++		irq_enter();
++		n94_clockevent_handle_fiq();
++		irq_exit();
++		set_irq_regs(old_regs);
++		return;
++	}
++
+ 	nmi_enter();
+ 
+ 	/* nop. FIQ handlers for special arch/arm features can be added here. */
+@@ -906,10 +929,21 @@
+ 
+ asmlinkage DEFINE_PER_CPU(u8 *, overflow_stack_ptr);
+ 
++/* Keep N94's emergency stack available without the failing allocator path. */
++static DEFINE_PER_CPU_ALIGNED(u8 [OVERFLOW_STACK_SIZE], n94_overflow_stack);
++
+ static int __init allocate_overflow_stacks(void)
+ {
+ 	u8 *stack;
+ 	int cpu;
++
++	if (of_machine_is_compatible("apple,n94")) {
++		for_each_possible_cpu(cpu)
++			per_cpu(overflow_stack_ptr, cpu) =
++				per_cpu(n94_overflow_stack, cpu) + OVERFLOW_STACK_SIZE;
++		pr_warn("N94: static overflow stacks installed\n");
++		return 0;
++	}
+ 
+ 	for_each_possible_cpu(cpu) {
+ 		stack = (u8 *)__get_free_page(GFP_KERNEL);
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -14,6 +14,7 @@
+ #include <linux/fs.h>
+ #include <linux/vmalloc.h>
+ #include <linux/sizes.h>
++#include <linux/of_fdt.h>
+ 
+ #include <asm/cp15.h>
+ #include <asm/cputype.h>
+@@ -1288,6 +1289,13 @@
+ 	memblock_set_current_limit(memblock_limit);
+ }
+ 
++/* paging_init() precedes unflatten_device_tree(): use the flat DT here. */
++static bool __init n94_early_machine(void)
++{
++	return initial_boot_params &&
++		of_flat_dt_is_compatible(of_get_flat_dt_root(), "apple,n94");
++}
++
+ static __init void prepare_page_table(void)
+ {
+ 	unsigned long addr;
+@@ -1335,8 +1343,21 @@
+ 	 * memory bank, up to the vmalloc region.
+ 	 */
+ 	for (addr = __phys_to_virt(end);
+-	     addr < VMALLOC_START; addr += PMD_SIZE)
++	     addr < VMALLOC_START; addr += PMD_SIZE) {
++		/*
++		 * N94 uses PAGE_OFFSET == PHYS_OFFSET == 0x80000000.
++		 * head.S maps the framebuffer and iBEC above the RAM bank's
++		 * 0x9f700000 end.  Preserve those Linux-created descriptors
++		 * here, not in the user-space clearing loop above.  A PMD
++		 * covers 2 MiB, including the final partial RAM section.
++		 * Otherwise the display survives only until a TLB eviction.
++		 */
++		if (n94_early_machine() &&
++		    PAGE_OFFSET == 0x80000000 &&
++		    (addr & PMD_MASK) >= 0x9f600000 && addr < 0xa0000000)
++			continue;
+ 		pmd_clear(pmd_off_k(addr));
++	}
+ }
+ 
+ #ifdef CONFIG_ARM_LPAE
+@@ -1379,19 +1400,103 @@
+ 	struct map_desc map;
+ 	unsigned long addr;
+ 	void *vectors;
+-
++	bool n94 = n94_early_machine();
++
++	pr_emerg("N94 devmap: 0 enter\n");
+ 	/*
+ 	 * Allocate the vector page early.
+ 	 */
+ 	vectors = early_alloc(PAGE_SIZE * 2);
++	pr_emerg("N94 devmap: 1 vectors allocated\n");
+ 
+ 	early_trap_init(vectors);
++	pr_emerg("N94 devmap: 2 traps initialized\n");
+ 
+ 	/*
+ 	 * Clear page table except top pmd used by early fixmaps
+ 	 */
+-	for (addr = VMALLOC_START; addr < (FIXADDR_TOP & PMD_MASK); addr += PMD_SIZE)
++	for (addr = VMALLOC_START; addr < (FIXADDR_TOP & PMD_MASK); addr += PMD_SIZE) {
++		/*
++		 * With RAM ending at 0x9f700000, VMALLOC_START is 0x9f800000,
++		 * not 0xa0000000.  head.S's display/iBEC descriptors therefore
++		 * live in this loop too.  Preserve their existing attributes;
++		 * do not change cacheability while the boot console uses them.
++		 */
++		if (n94 && PAGE_OFFSET == 0x80000000 &&
++		    addr >= 0x9f800000 && addr < 0xa0000000)
++			continue;
+ 		pmd_clear(pmd_off_k(addr));
++	}
++	pr_emerg("N94 devmap: 3 vmalloc cleared\n");
++
++	if (n94) {
++		/* Reserve even unused holes between the inherited head.S maps. */
++		vm_reserve_area_early(0x9f800000, SZ_8M, devicemaps_init);
++		pr_emerg("N94 devmap: display reserved, vmalloc=%08lx\n",
++			 VMALLOC_START);
++		/* N94 A5 AIC v1: fixed early mapping, available before slab/ioremap. */
++		map.pfn = __phys_to_pfn(0x3f200000);
++		map.virtual = 0xfe000000;
++		map.length = SZ_64K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++		pr_emerg("N94 devmap: 3a AIC mapped\n");
++
++		/* N94 A5 timer/PMGR block.  The proven 32-bit timebase lives
++		 * at +0x3020; keep the first probe entirely in the early static map.
++		 */
++		map.pfn = __phys_to_pfn(0x3f100000);
++		map.virtual = 0xfe010000;
++		map.length = SZ_128K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++		pr_emerg("N94 devmap: 3b timer mapped\n");
++
++		/* N94 Cortex-A9 CBAR reports 0x3e100000.  Map the MPCore private
++		 * peripheral window so the global/private timers can be identified.
++		 */
++		map.pfn = __phys_to_pfn(0x3e100000);
++		map.virtual = 0xfe030000;
++		map.length = SZ_8K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++		pr_emerg("N94 devmap: 3c MPCore private window mapped\n");
++
++		/* The N94 device tree describes perfcounter,s5l8940x as three 4 KiB
++		 * apertures.  PMGR +0x4000 is already covered by the mapping above;
++		 * map the other two read-only probe targets into unused early VA space.
++		 */
++		map.pfn = __phys_to_pfn(0x3d300000);
++		map.virtual = 0xfe040000;
++		map.length = SZ_4K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++
++		map.pfn = __phys_to_pfn(0x3f800000);
++		map.virtual = 0xfe041000;
++		map.length = SZ_4K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++		pr_emerg("N94 devmap: 3d perfcounter windows mapped\n");
++
++		/* Apple DT: OTG PHY at arm-io +0x06000000 and the Synopsys
++		 * device core at usb-complex +0, translated through
++		 * usb-complex ranges to arm-io +0x06100000.  These mappings are
++		 * initially used only for read-only identity/configuration probes.
++		 */
++		map.pfn = __phys_to_pfn(0x36000000);
++		map.virtual = 0xfe042000;
++		map.length = SZ_4K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++
++		map.pfn = __phys_to_pfn(0x36100000);
++		map.virtual = 0xfe050000;
++		map.length = SZ_64K;
++		map.type = MT_DEVICE;
++		iotable_init(&map, 1);
++		pr_emerg("N94 devmap: 3e USB PHY/device windows mapped\n");
++	}
+ 
+ 	if (__atags_pointer) {
+ 		/* create a read-only mapping of the device tree */
+@@ -1401,6 +1506,7 @@
+ 		map.type = MT_MEMORY_RO;
+ 		create_mapping(&map);
+ 	}
++	pr_emerg("N94 devmap: 4 fdt mapped\n");
+ 
+ 	/*
+ 	 * Map the kernel if it is XIP.
+@@ -1446,6 +1552,7 @@
+ 	map.type = MT_LOW_VECTORS;
+ #endif
+ 	create_mapping(&map);
++	pr_emerg("N94 devmap: 5 vectors mapped\n");
+ 
+ 	if (!vectors_high()) {
+ 		map.virtual = 0;
+@@ -1460,6 +1567,7 @@
+ 	map.length = PAGE_SIZE;
+ 	map.type = MT_LOW_VECTORS;
+ 	create_mapping(&map);
++	pr_emerg("N94 devmap: 6 vectors ro mapped\n");
+ 
+ 	/*
+ 	 * Ask the machine support to map in the statically mapped devices.
+@@ -1468,10 +1576,13 @@
+ 		mdesc->map_io();
+ 	else
+ 		debug_ll_io_init();
++	pr_emerg("N94 devmap: 7 machine io mapped\n");
+ 	fill_pmd_gaps();
++	pr_emerg("N94 devmap: 8 pmd gaps filled\n");
+ 
+ 	/* Reserve fixed i/o space in VMALLOC region */
+ 	pci_reserve_io();
++	pr_emerg("N94 devmap: 9 pci io reserved\n");
+ 
+ 	/*
+ 	 * Finally flush the caches and tlb to ensure that we're in a
+@@ -1480,10 +1591,13 @@
+ 	 * back.  After this point, we can start to touch devices again.
+ 	 */
+ 	local_flush_tlb_all();
++	pr_emerg("N94 devmap: 10 tlb flushed\n");
+ 	flush_cache_all();
++	pr_emerg("N94 devmap: 11 cache flushed\n");
+ 
+ 	/* Enable asynchronous aborts */
+ 	early_abt_enable();
++	pr_emerg("N94 devmap: 12 complete\n");
+ }
+ 
+ static void __init kmap_init(void)
+@@ -1763,11 +1877,14 @@
+ {
+ 	void *zero_page;
+ 
++	pr_emerg("N94 paging: 0 enter\n");
+ 	pr_debug("physical kernel sections: 0x%08llx-0x%08llx\n",
+ 		 kernel_sec_start, kernel_sec_end);
+ 
+ 	prepare_page_table();
++	pr_emerg("N94 paging: 1 page table prepared\n");
+ 	map_lowmem();
++	pr_emerg("N94 paging: 2 lowmem mapped\n");
+ 	memblock_set_current_limit(arm_lowmem_limit);
+ 	pr_debug("lowmem limit is %08llx\n", (long long)arm_lowmem_limit);
+ 	/*
+@@ -1775,21 +1892,29 @@
+ 	 * be used
+ 	 */
+ 	map_kernel();
++	pr_emerg("N94 paging: 3 kernel mapped\n");
+ 	dma_contiguous_remap();
++	pr_emerg("N94 paging: 4 dma remapped\n");
+ 	early_fixmap_shutdown();
++	pr_emerg("N94 paging: 5 fixmap shut down\n");
+ 	devicemaps_init(mdesc);
++	pr_emerg("N94 paging: 6 devices mapped\n");
+ 	kmap_init();
+ 	tcm_init();
++	pr_emerg("N94 paging: 7 kmap/tcm ready\n");
+ 
+ 	top_pmd = pmd_off_k(0xffff0000);
+ 
+ 	/* allocate the zero page. */
+ 	zero_page = early_alloc(PAGE_SIZE);
++	pr_emerg("N94 paging: 8 zero page allocated\n");
+ 
+ 	bootmem_init();
++	pr_emerg("N94 paging: 9 bootmem ready\n");
+ 
+ 	empty_zero_page = virt_to_page(zero_page);
+ 	__flush_dcache_folio(NULL, page_folio(empty_zero_page));
++	pr_emerg("N94 paging: 10 complete\n");
+ }
+ 
+ void __init early_mm_init(const struct machine_desc *mdesc)
+--- a/arch/arm/mm/pageattr.c
++++ b/arch/arm/mm/pageattr.c
+@@ -4,6 +4,7 @@
+  */
+ #include <linux/mm.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ 
+ #include <asm/tlbflush.h>
+ #include <asm/set_memory.h>
+@@ -63,6 +64,19 @@
+ 	if (!size)
+ 		return 0;
+ 
++	/*
++	 * The experimental Apple N94 port currently retains iBoot's unusual
++	 * cache/TLB state while the A5 MMU description is being reconstructed.
++	 * Applying a page attribute update at this point corrupts the caller's
++	 * stack canary after the Swift TLB maintenance operation.  Keep the
++	 * workaround local to N94 so the rest of ARM retains normal W^X/RO
++	 * handling; remove this once the A5 cache and TLB operations are native.
++	 */
++	if (of_machine_is_compatible("apple,n94")) {
++		pr_warn_once("N94: dynamic page attribute updates deferred\n");
++		return 0;
++	}
++
+ 	if (!range_in_range(start, size, MODULES_VADDR, MODULES_END) &&
+ 	    !range_in_range(start, size, VMALLOC_START, VMALLOC_END))
+ 		return -EINVAL;
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -375,6 +375,38 @@
+ 	help
+ 	  This option enables support for the ARM global timer unit.
+ 
++config APPLE_N94_TIMEBASE
++	bool "Apple N94 timebase clocksource and decrementer clockevent"
++	depends on ARM && OF
++	select TIMER_OF
++	help
++	  Register the free-running 32-bit PMGR counter and the relative
++	  decrementer used during the experimental iPhone 4S (N94) bring-up.
++	  Decrementer expiry is delivered through the platform AIC type-4 path.
++
++config APPLE_N94_TIMER_IRQ_PROBE
++	bool "Apple N94 one-shot AIC timer IRQ-delivery probe"
++	depends on APPLE_N94_TIMEBASE
++	help
++	  Perform one bounded, early-boot delivery test of the N94 timer
++	  decrementer and the AIC type-4 special timer event.  The probe enables
++	  CPU IRQ delivery for at most 20 ms, while all external AIC sources and
++	  IPIs remain masked.  The early N94 handler records and acknowledges only
++	  the special timer event.  The decrementer and CPSR are restored.
++
++	  This is bring-up instrumentation, not a clock-event driver.
++
++config APPLE_N94_TWD_COUNT_PROBE
++	bool "Apple N94 Cortex-A9 private timer count probe"
++	depends on APPLE_N94_TIMEBASE
++	help
++	  Perform one bounded, early-boot count/expiry test of the Cortex-A9
++	  private timer.  The test uses one-shot mode with IRQ generation disabled,
++	  keeps CPU IRQ and FIQ masked, and restores the timer and CPSR state before
++	  continuing.  IRQ delivery must be tested later, after IRQ initialization.
++
++	  This is bring-up instrumentation, not a clock-event driver.
++
+ config ARM_GT_INITIAL_PRESCALER_VAL
+ 	int "ARM global timer initial prescaler value"
+ 	default 2 if ARCH_ZYNQ
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -63,6 +63,7 @@
+ obj-$(CONFIG_ARC_TIMERS)		+= arc_timer.o
+ obj-$(CONFIG_ARM_ARCH_TIMER)		+= arm_arch_timer.o
+ obj-$(CONFIG_ARM_GLOBAL_TIMER)		+= arm_global_timer.o
++obj-$(CONFIG_APPLE_N94_TIMEBASE)	+= timer-apple-n94.o
+ obj-$(CONFIG_ARMV7M_SYSTICK)		+= armv7m_systick.o
+ obj-$(CONFIG_ARM_TIMER_SP804)		+= timer-sp804.o
+ obj-$(CONFIG_ARCH_HAS_TICK_BROADCAST)	+= dummy_timer.o
+--- a/drivers/clocksource/timer-apple-n94.c
++++ b/drivers/clocksource/timer-apple-n94.c
+@@ -0,0 +1,333 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Apple N94 (iPhone 4S) PMGR clocksource and decrementer clockevent.
++ *
++ * Hardware probing showed that the adjacent-SoC 64-bit layouts do not
++ * advance on N94, while the PMGR register described by Apple's device tree
++ * as the watchdog counter advances continuously.  The device-tree node maps
++ * the 32-bit free-running register.  Apple's N94 timebase callbacks program
++ * a relative 32-bit decrementer at timer + 0x2014.  XNU registers a dedicated
++ * tbd_fiq_handler for its expiry; the AIC event register is not involved.
++ */
++
++#include <linux/clocksource.h>
++#include <linux/clockchips.h>
++#include <linux/compiler.h>
++#include <linux/hardirq.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/sched_clock.h>
++
++#include <asm/barrier.h>
++#include <asm/irq_regs.h>
++#include <asm/irqflags.h>
++#include <asm/processor.h>
++#include <asm/ptrace.h>
++
++static void __iomem *n94_timebase_base;
++static void __iomem *n94_decrementer;
++static bool n94_clockevent_registered;
++static u32 n94_clockevent_programs;
++static u32 n94_clockevent_last_delta;
++static u32 n94_clockevent_read_first;
++static u32 n94_clockevent_read_second;
++static u32 n94_clockevent_deadline;
++
++extern void n94_bootfb_draw_clockevent(u32 programs, u32 delta,
++				       u32 first, u32 second);
++
++#define N94_TIMEBASE_PHYS	0x3f103020
++#define N94_TIMEBASE_VIRT	0xfe013020
++#define N94_DECREMENTER_VIRT	0xfe015014
++
++static u64 notrace n94_timebase_read_counter(void)
++{
++	return readl_relaxed(n94_timebase_base);
++}
++
++static u32 n94_decrementer_read(void)
++{
++	u32 value;
++
++	/* Match the N94 XNU decrementer-read callback. */
++	asm volatile("ldrex %0, [%1]\n\tclrex"
++		     : "=&r" (value) : "r" (n94_decrementer) : "memory");
++	return value;
++}
++
++#ifdef CONFIG_APPLE_N94_TIMER_IRQ_PROBE
++#define N94_EVENT_PROBE_DELTA	240000U
++#define N94_EVENT_PROBE_WINDOW	480000U
++#define N94_EVENT_PROBE_MAX_POLLS 2000000U
++
++extern u32 n94_timer_irq_probe_armed;
++extern u32 n94_timer_irq_probe_seen;
++extern u32 n94_timer_irq_probe_event;
++extern u32 n94_timer_irq_probe_data;
++extern u32 n94_timer_irq_probe_ack;
++extern void n94_bootfb_draw_irq_probe(u32 event, u32 data, u32 ack,
++				      char state);
++
++static void __init n94_timer_irq_delivery_probe(void)
++{
++	unsigned long flags;
++	u32 old_decrementer;
++	u32 event;
++	u32 event_data;
++	u32 ack;
++	u32 polls = 0;
++	u32 programmed;
++	u32 start;
++	u32 stop;
++	u32 now;
++	bool hit;
++
++	flags = arch_local_save_flags();
++	n94_bootfb_draw_irq_probe(0, 0, 0, 'P');
++	local_irq_disable();
++	local_fiq_disable();
++	old_decrementer = readl_relaxed(IOMEM(N94_DECREMENTER_VIRT));
++	WRITE_ONCE(n94_timer_irq_probe_seen, 0);
++	WRITE_ONCE(n94_timer_irq_probe_event, 0);
++	WRITE_ONCE(n94_timer_irq_probe_data, 0);
++	WRITE_ONCE(n94_timer_irq_probe_ack, 0);
++	smp_wmb();
++	WRITE_ONCE(n94_timer_irq_probe_armed, 1);
++
++	start = (u32)n94_timebase_read_counter();
++	programmed = N94_EVENT_PROBE_DELTA;
++	stop = start + N94_EVENT_PROBE_WINDOW;
++
++	/* XNU passes this platform callback a relative decrementer value. */
++	writel_relaxed(programmed, IOMEM(N94_DECREMENTER_VIRT));
++	dsb(sy);
++	local_irq_enable();
++
++	do {
++		if (READ_ONCE(n94_timer_irq_probe_seen))
++			break;
++		now = (u32)n94_timebase_read_counter();
++		polls++;
++		cpu_relax();
++	} while ((s32)(now - stop) < 0 && polls < N94_EVENT_PROBE_MAX_POLLS);
++
++	local_irq_disable();
++	WRITE_ONCE(n94_timer_irq_probe_armed, 0);
++	writel_relaxed(old_decrementer, IOMEM(N94_DECREMENTER_VIRT));
++	dsb(sy);
++	smp_rmb();
++	hit = READ_ONCE(n94_timer_irq_probe_seen);
++	event = READ_ONCE(n94_timer_irq_probe_event);
++	event_data = READ_ONCE(n94_timer_irq_probe_data);
++	ack = READ_ONCE(n94_timer_irq_probe_ack);
++	arch_local_irq_restore(flags);
++	n94_bootfb_draw_irq_probe(event, event_data, ack, hit ? 'Y' : 'N');
++
++	pr_info("N94 timer IRQ probe: start=%08x value=%08x old=%08x event=%08x data=%08x ack=%08x polls=%u hit=%s\n",
++		start, programmed, old_decrementer, event, event_data, ack,
++		polls, hit ? "yes" : "no");
++}
++#else
++static inline void n94_timer_irq_delivery_probe(void)
++{
++}
++#endif
++
++static u64 n94_timebase_clocksource_read(struct clocksource *cs)
++{
++	return n94_timebase_read_counter();
++}
++
++static struct clocksource n94_timebase_clocksource = {
++	.name = "apple_n94_timebase",
++	.rating = 350,
++	.read = n94_timebase_clocksource_read,
++	.mask = CLOCKSOURCE_MASK(32),
++	.flags = CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static int n94_clockevent_shutdown(struct clock_event_device *evt)
++{
++	WRITE_ONCE(n94_clockevent_deadline, 0);
++	/* Zero produces an AIC type-7 event on N94; park it far ahead instead. */
++	writel_relaxed(0x7fffffff, n94_decrementer);
++	dsb(sy);
++	return 0;
++}
++
++static int n94_clockevent_set_oneshot(struct clock_event_device *evt)
++{
++	/* tick_setup_periodic() immediately follows with set_next_event(). */
++	return 0;
++}
++
++static int n94_clockevent_next_event(unsigned long delta,
++				     struct clock_event_device *evt)
++{
++	unsigned int i;
++	u32 now = (u32)n94_timebase_read_counter();
++
++	/* XNU's ml_set_decrementer callback writes a relative tick count. */
++	WRITE_ONCE(n94_clockevent_deadline, now + (u32)delta);
++	writel_relaxed((u32)delta, n94_decrementer);
++	dsb(sy);
++	n94_clockevent_last_delta = (u32)delta;
++	n94_clockevent_read_first = n94_decrementer_read();
++	for (i = 0; i < 256; i++)
++		cpu_relax();
++	n94_clockevent_read_second = n94_decrementer_read();
++	n94_clockevent_programs++;
++	if (n94_clockevent_programs <= 16 ||
++	    !(n94_clockevent_programs & 0xff))
++		n94_bootfb_draw_clockevent(n94_clockevent_programs,
++					   n94_clockevent_last_delta,
++					   n94_clockevent_read_first,
++					   n94_clockevent_read_second);
++	return 0;
++}
++
++static struct clock_event_device n94_clockevent = {
++	.name = "apple_n94_decrementer",
++	.rating = 350,
++	.features = CLOCK_EVT_FEAT_ONESHOT,
++	.set_state_shutdown = n94_clockevent_shutdown,
++	.set_state_oneshot = n94_clockevent_set_oneshot,
++	.tick_resume = n94_clockevent_shutdown,
++	.set_next_event = n94_clockevent_next_event,
++};
++
++/* Called from the N94 ARM FIQ exception path after full register save. */
++void n94_clockevent_handle_fiq(void)
++{
++	if (likely(READ_ONCE(n94_clockevent_registered)))
++		n94_clockevent.event_handler(&n94_clockevent);
++}
++
++/*
++ * XNU's N94 timer trampoline branches into the common IRQ exception entry.
++ * The AIC EVENT register reports type 7 while that private timer exception is
++ * pending.  Accept it only when the clockevent has an armed deadline and the
++ * proven timebase says that deadline has expired; this rejects the stale
++ * type-7 value observed during early boot.
++ */
++bool n94_clockevent_handle_irq_event(void)
++{
++	u32 deadline;
++	u32 now;
++
++	if (!READ_ONCE(n94_clockevent_registered))
++		return false;
++
++	deadline = READ_ONCE(n94_clockevent_deadline);
++	if (!deadline)
++		return false;
++
++	now = (u32)n94_timebase_read_counter();
++	if ((s32)(now - deadline) < 0)
++		return false;
++
++	WRITE_ONCE(n94_clockevent_deadline, 0);
++	n94_clockevent.event_handler(&n94_clockevent);
++	return true;
++}
++
++/*
++ * Bring-up fallback for N94 revisions where the Apple decrementer/FIQ route
++ * is not yet understood.  The generic idle loop enters with IRQs disabled,
++ * so wait for the proven 24 MHz counter deadline and deliver the event with
++ * normal hardirq accounting.  Returning true keeps arch_cpu_idle() away from
++ * WFI, which could never wake without a working hardware clockevent.
++ */
++bool n94_clockevent_poll_idle(void)
++{
++	struct pt_regs regs = { .ARM_cpsr = SVC_MODE };
++	struct pt_regs *old_regs;
++	u32 deadline;
++
++	if (!READ_ONCE(n94_clockevent_registered))
++		return false;
++
++	deadline = READ_ONCE(n94_clockevent_deadline);
++	if (!deadline)
++		return true;
++
++	while ((s32)((u32)n94_timebase_read_counter() - deadline) < 0)
++		cpu_relax();
++
++	WRITE_ONCE(n94_clockevent_deadline, 0);
++	old_regs = set_irq_regs(&regs);
++	irq_enter();
++	n94_clockevent.event_handler(&n94_clockevent);
++	irq_exit();
++	set_irq_regs(old_regs);
++	return true;
++}
++
++static int __init n94_timebase_of_init(struct device_node *np)
++{
++	struct resource res;
++	u32 first;
++	u32 second;
++	u32 rate;
++	unsigned int i;
++	int ret;
++
++	if (of_property_read_u32(np, "clock-frequency", &rate) || !rate) {
++		pr_err("N94 timebase: missing clock-frequency\n");
++		return -EINVAL;
++	}
++
++	if (of_address_to_resource(np, 0, &res) ||
++	    res.start != N94_TIMEBASE_PHYS || resource_size(&res) < 4) {
++		pr_err("N94 timebase: unexpected register resource\n");
++		return -EINVAL;
++	}
++
++	/*
++	 * N94 devicemaps_init() already maps PMGR 0x3f100000 at 0xfe010000.
++	 * Reuse that early static mapping: this bring-up tree has previously
++	 * shown vmalloc/ioremap instability, so a second mapping would add an
++	 * unrelated failure mode to the clocksource test.
++	 */
++	n94_timebase_base = IOMEM(N94_TIMEBASE_VIRT);
++	n94_decrementer = IOMEM(N94_DECREMENTER_VIRT);
++
++	first = n94_timebase_read_counter();
++	for (i = 0; i < 4096; i++)
++		cpu_relax();
++	second = n94_timebase_read_counter();
++	if (second == first) {
++		pr_err("N94 timebase: counter is not advancing (%08x -> %08x)\n",
++		       first, second);
++		ret = -ENODEV;
++		goto out_clear;
++	}
++
++	n94_timer_irq_delivery_probe();
++
++	ret = clocksource_register_hz(&n94_timebase_clocksource, rate);
++	if (ret)
++		goto out_clear;
++
++	sched_clock_register(n94_timebase_read_counter, 32, rate);
++	n94_clockevent.cpumask = cpumask_of(0);
++	clockevents_config_and_register(&n94_clockevent, rate, 0x100,
++					0x7fffffff);
++	WRITE_ONCE(n94_clockevent_registered, true);
++	n94_bootfb_draw_clockevent(n94_clockevent_programs,
++				   n94_clockevent_last_delta,
++				   n94_clockevent_read_first,
++				   n94_clockevent_read_second);
++	pr_info("N94 timebase: 32-bit clocksource + oneshot clockevent at %u Hz, sample delta %u\n",
++		rate, second - first);
++	return 0;
++
++out_clear:
++	n94_timebase_base = NULL;
++	return ret;
++}
++
++TIMER_OF_DECLARE(apple_n94_timebase, "apple,n94-timebase",
++		 n94_timebase_of_init);
+--- a/init/main.c
++++ b/init/main.c
+@@ -13,6 +13,7 @@
+ #define DEBUG		/* Enable initcall_debug */
+ 
+ #include <linux/types.h>
++#include <linux/of.h>
+ #include <linux/extable.h>
+ #include <linux/module.h>
+ #include <linux/proc_fs.h>
+@@ -134,6 +135,14 @@
+ /* Default late time init is NULL. archs can override this later. */
+ void (*__initdata late_time_init)(void);
+ 
++static void __init n94_start_checkpoint(const char *step)
++{
++	if (IS_ENABLED(CONFIG_APPLE_N94_TIMEBASE) &&
++	    of_machine_is_compatible("apple,n94"))
++		pr_emerg("N94 START %s\n", step);
++}
++
++
+ /* Untouched command line saved by arch-specific code. */
+ char __initdata boot_command_line[COMMAND_LINE_SIZE];
+ /* Untouched saved command line (eg. for /proc) */
+@@ -977,24 +986,34 @@
+ 	hrtimers_init();
+ 	softirq_init();
+ 	timekeeping_init();
++	n94_start_checkpoint("00 time_init enter");
+ 	time_init();
++	n94_start_checkpoint("01 time_init returned");
+ 
+ 	/* This must be after timekeeping is initialized */
+ 	random_init();
++	n94_start_checkpoint("02 random ready");
+ 
+ 	/* These make use of the fully initialized rng */
+ 	kfence_init();
++	n94_start_checkpoint("03 kfence ready");
+ 	boot_init_stack_canary();
++	n94_start_checkpoint("04 canary ready");
+ 
+ 	perf_event_init();
++	n94_start_checkpoint("05 perf ready");
+ 	profile_init();
++	n94_start_checkpoint("06 profile ready");
+ 	call_function_init();
+ 	WARN(!irqs_disabled(), "Interrupts were enabled early\n");
+ 
++	n94_start_checkpoint("07 IRQ enable enter");
+ 	early_boot_irqs_disabled = false;
+ 	local_irq_enable();
++	n94_start_checkpoint("08 IRQ enabled");
+ 
+ 	kmem_cache_init_late();
++	n94_start_checkpoint("09 slab late ready");
+ 
+ 	/*
+ 	 * HACK ALERT! This is early. We're enabling the console before
+@@ -1002,6 +1021,7 @@
+ 	 * this. But we do want output early, in case something goes wrong.
+ 	 */
+ 	console_init();
++	n94_start_checkpoint("10 consoles ready");
+ 	if (panic_later)
+ 		panic("Too many boot %s vars at `%s'", panic_later,
+ 		      panic_param);
+@@ -1030,7 +1050,9 @@
+ 	if (late_time_init)
+ 		late_time_init();
+ 	sched_clock_init();
++	n94_start_checkpoint("11 sched clock ready");
+ 	calibrate_delay();
++	n94_start_checkpoint("12 delay calibrated");
+ 
+ 	arch_cpu_finalize_init();
+ 
+@@ -1065,6 +1087,7 @@
+ 	kcsan_init();
+ 
+ 	/* Do the rest non-__init'ed, we're now alive */
++	n94_start_checkpoint("13 rest_init enter");
+ 	arch_call_rest_init();
+ 
+ 	/*
+@@ -1219,6 +1242,10 @@
+ }
+ #endif /* !TRACEPOINTS_ENABLED */
+ 
++/* Temporary N94 bring-up breadcrumbs, reported by the ARM oops path. */
++initcall_t n94_active_initcall;
++initcall_t n94_last_initcall;
++
+ int __init_or_module do_one_initcall(initcall_t fn)
+ {
+ 	int count = preempt_count();
+@@ -1228,9 +1255,12 @@
+ 	if (initcall_blacklisted(fn))
+ 		return -EPERM;
+ 
++	n94_active_initcall = fn;
+ 	do_trace_initcall_start(fn);
+ 	ret = fn();
+ 	do_trace_initcall_finish(fn, ret);
++	n94_last_initcall = fn;
++	n94_active_initcall = NULL;
+ 
+ 	msgbuf[0] = 0;
+ 

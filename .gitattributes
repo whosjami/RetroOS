@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.S text eol=lf
+*.c text eol=lf
+*.dts text eol=lf
+*.ld text eol=lf
+*.md text eol=lf
+*.patch text eol=lf

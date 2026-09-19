@@ -1,0 +1,31 @@
+.DS_Store
+*.o
+*.elf
+*.bin
+*.dtb
+*.cpio
+*.cpio.gz
+*.img3
+*.img4
+*.ipsw
+*.dfu
+*.log
+__pycache__/
+*.py[cod]
+
+# Local upstream trees and generated output.
+/build/
+/work/
+
+# Apple firmware must never be committed.
+iBSS*
+iBEC*
+DeviceTree*.raw
+
+# Credentials and local device state.
+.env
+.env.*
+*.key
+*.pem
+known_hosts
+.irecovery

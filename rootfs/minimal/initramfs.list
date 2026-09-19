@@ -1,0 +1,4 @@
+dir /dev 0755 0 0
+dir /proc 0555 0 0
+dir /sys 0555 0 0
+file /init ../../rootfs/minimal/init 0755 0 0
