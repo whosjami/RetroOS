@@ -16,6 +16,7 @@ __pycache__/
 # Local upstream trees and generated output.
 /build/
 /work/
+/boot/manifest.json
 
 # Apple firmware must never be committed.
 iBSS*

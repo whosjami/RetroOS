@@ -16,5 +16,5 @@ kernel_image:
     .long 0
     .long 0
 kernel_payload:
-    .incbin "../linux-6.6/arch/arm/boot/zImage"
+    .incbin "../work/linux-6.6/arch/arm/boot/zImage"
 kernel_payload_end:
